@@ -8,7 +8,7 @@ import os
 import re
 import shlex
 from shutil import copyfile, copyfileobj, copymode, rmtree
-from tempfile import mkdtemp, mkstemp
+from tempfile import TemporaryDirectory, mkdtemp, mkstemp
 from typing import TYPE_CHECKING, Iterable, Iterator, Literal, TypedDict, Union
 
 from mutagen.flac import FLAC
@@ -70,6 +70,10 @@ ONE_STREAM = {
 ONE_STREAM_WITH_PICTURES = {"aif", "aifc", "aiff", "flac", "mp3"}
 # Input files that _write_replaygain_tags() can write to
 REPLAYGAIN_EXTS = {".mp3", ".mp4", ".m4a", ".m4v", ".mov", ".ogg", ".opus"}
+
+# Encoders to try, in this order, if the output cannot hold a subtitle stream as
+# it is. ffmpeg only converts text subtitles with these.
+TEXT_SUBTITLE_ENCODERS = ("subrip", "mov_text", "webvtt")
 
 # Stream dispositions that make sense for audio, as named by ffmpeg's
 # -disposition option. When printing a stream, ffmpeg writes "hearing impaired"
@@ -340,8 +344,12 @@ class MediaFile:
 
             elif "Subtitle" in line:
                 _logger.debug(f"Found subtitle stream at index {stream_id}")
+                codec_match = re.search(r"Subtitle: (\w+)", line)
                 self.streams["subtitle"][stream_id] = SubtitleStream(
-                    self.ffmpeg_normalize, self, stream_id
+                    self.ffmpeg_normalize,
+                    self,
+                    stream_id,
+                    codec=codec_match.group(1) if codec_match else None,
                 )
 
             elif "Attachment" in line and stream_id not in self.attachment_streams:
@@ -1270,10 +1278,92 @@ class MediaFile:
             )
         return encoder
 
+    def _can_write_subtitles(self, stream: SubtitleStream, encoder: str) -> bool:
+        """
+        Test whether ffmpeg can write a subtitle stream to the output format.
+
+        This only writes the header of a temporary file, so the answer fits the
+        installed ffmpeg version and the input is not read to the end.
+
+        Args:
+            stream (SubtitleStream): The subtitle stream
+            encoder (str): The subtitle encoder, or "copy"
+
+        Returns:
+            bool: True if ffmpeg accepts the combination, False otherwise
+        """
+        settings = self.ffmpeg_normalize
+        cmd = [settings.ffmpeg_exe, "-hide_banner", "-y"]
+        cmd.extend(settings.extra_input_options or [])
+        cmd.extend(["-i", self.input_file, "-map", f"0:{stream.stream_id}"])
+        cmd.extend(["-c:s", encoder, "-t", "0"])
+        if settings.output_format:
+            cmd.extend(["-f", settings.output_format])
+        with TemporaryDirectory() as temp_dir:
+            cmd.append(os.path.join(temp_dir, f"trial.{self.output_ext}"))
+            try:
+                CommandRunner().run_command(cmd)
+            except RuntimeError as e:
+                _logger.debug(f"Could not write subtitles with '{encoder}'. {e}")
+                return False
+        return True
+
+    def _get_subtitle_encoders(self) -> dict[int, str]:
+        """
+        Choose how to write each subtitle stream: copy it if the output format
+        allows that, otherwise convert it to a text format that does. Streams
+        that cannot be written either way are left out, with a warning.
+
+        Returns:
+            dict[int, str]: Encoder name or "copy" for each stream ID to write
+        """
+        if self.ffmpeg_normalize.subtitle_disable:
+            return {}
+
+        streams = self.streams["subtitle"]
+        if any(
+            option.startswith(("-c:s", "-codec:s", "-scodec"))
+            for option in self.ffmpeg_normalize.extra_output_options or []
+        ):
+            # the user's choice comes later in the command and replaces "copy"
+            return dict.fromkeys(streams, "copy")
+
+        # a file can have dozens of subtitle streams, but few different codecs
+        encoder_for_codec: dict[str | None, str | None] = {}
+        encoders: dict[int, str] = {}
+        for stream_id, stream in streams.items():
+            if stream.codec not in encoder_for_codec:
+                encoder_for_codec[stream.codec] = next(
+                    (
+                        encoder
+                        for encoder in ("copy", *TEXT_SUBTITLE_ENCODERS)
+                        if self._can_write_subtitles(stream, encoder)
+                    ),
+                    None,
+                )
+            encoder = encoder_for_codec[stream.codec]
+            if encoder is not None:
+                encoders[stream_id] = encoder
+
+            # ReplayGain discards the output of this pass
+            if encoder == "copy" or self.ffmpeg_normalize.replaygain:
+                continue
+            outcome = (
+                "They will be left out."
+                if encoder is None
+                else f"Converting them with '{encoder}'."
+            )
+            _logger.warning(
+                f"{self.input_file}: The output format {self._output_container} does "
+                f"not support the {stream.codec} subtitles in stream {stream_id}. {outcome}"
+            )
+        return encoders
+
     def _get_disposition_options(
         self,
         streams_to_normalize: list[AudioStream],
         streams_to_passthrough: list[AudioStream],
+        subtitle_ids: list[int],
     ) -> list[str]:
         """
         Return the options that carry the input's disposition flags (default,
@@ -1281,6 +1371,11 @@ class MediaFile:
 
         Filter outputs have no disposition of their own. Copied streams keep
         theirs without any option.
+
+        Args:
+            streams_to_normalize (list[AudioStream]): The normalized streams
+            streams_to_passthrough (list[AudioStream]): The copied audio streams
+            subtitle_ids (list[int]): IDs of the subtitle streams in the output
 
         Returns:
             list[str]: ffmpeg options, empty if there is nothing to carry over
@@ -1311,8 +1406,7 @@ class MediaFile:
             other_streams: dict[str, list[int]] = {}
             if self._can_write_output_video():
                 other_streams["v"] = list(self.streams["video"])
-            if not self.ffmpeg_normalize.subtitle_disable:
-                other_streams["s"] = list(self.streams["subtitle"])
+            other_streams["s"] = subtitle_ids
             for stream_key, stream_ids in other_streams.items():
                 if len(stream_ids) < 2 or any(
                     "default" in self.stream_dispositions[stream_id]
@@ -1370,7 +1464,8 @@ class MediaFile:
         output_stream_types: list[Literal["audio", "video", "subtitle"]] = ["audio"]
         if self._can_write_output_video():
             output_stream_types.append("video")
-        if not self.ffmpeg_normalize.subtitle_disable:
+        subtitle_encoders = self._get_subtitle_encoders()
+        if subtitle_encoders:
             output_stream_types.append("subtitle")
 
         # base command, here we will add all other options
@@ -1431,6 +1526,11 @@ class MediaFile:
                             ]
                         )
                     continue
+                if stream_type == "subtitle":
+                    # some subtitle streams may have been left out
+                    for idx, stream_id in enumerate(subtitle_encoders):
+                        cmd.extend([f"-map_metadata:s:s:{idx}", f"0:s:{stream_id}"])
+                    continue
                 for idx, _ in enumerate(self.streams[stream_type].items()):
                     cmd.extend(
                         [
@@ -1483,7 +1583,9 @@ class MediaFile:
             output_audio_idx += 1
 
         cmd.extend(
-            self._get_disposition_options(streams_to_normalize, streams_to_passthrough)
+            self._get_disposition_options(
+                streams_to_normalize, streams_to_passthrough, list(subtitle_encoders)
+            )
         )
 
         # other audio options (if any) - only apply to normalized streams
@@ -1532,11 +1634,8 @@ class MediaFile:
                     cmd.extend([f"-sample_fmt:a:{idx}", sample_fmt])
 
         # ... and subtitles
-        if not self.ffmpeg_normalize.subtitle_disable:
-            for s in self.streams["subtitle"].keys():
-                cmd.extend(["-map", f"0:{s}"])
-            # copy subtitles
-            cmd.extend(["-c:s", "copy"])
+        for idx, (stream_id, encoder) in enumerate(subtitle_encoders.items()):
+            cmd.extend(["-map", f"0:{stream_id}", f"-c:s:{idx}", encoder])
 
         # ... and attachments, which only Matroska can hold
         if self.attachment_streams and self._output_container in (

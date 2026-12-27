@@ -420,6 +420,8 @@ Will attempt to copy video codec by default.
 
 Do not write subtitle streams to output
 
+Subtitles are copied by default. If the output format can't hold them, text subtitles are converted to SubRip, MOV text or WebVTT, and other subtitles are left out. The program warns in both cases. To choose the format yourself, pass e.g. `-e "-c:s mov_text"`.
+
 ### `-mn, --metadata-disable`
 
 Do not write metadata to output

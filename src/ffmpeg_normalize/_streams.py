@@ -148,9 +148,15 @@ class VideoStream(MediaStream):
 
 class SubtitleStream(MediaStream):
     def __init__(
-        self, ffmpeg_normalize: FFmpegNormalize, media_file: MediaFile, stream_id: int
+        self,
+        ffmpeg_normalize: FFmpegNormalize,
+        media_file: MediaFile,
+        stream_id: int,
+        codec: str | None = None,
     ):
         super().__init__(ffmpeg_normalize, media_file, "subtitle", stream_id)
+        # Codec name as printed by ffmpeg, e.g. "subrip"
+        self.codec = codec
 
 
 class AudioStream(MediaStream):
