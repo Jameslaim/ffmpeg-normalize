@@ -133,9 +133,6 @@ _INFO_LINE_PREFIXES = (
     "chapters:",
     "chapter #",
     "press [q]",
-    "frame=",
-    "size=",
-    "video:",
     # side data entries
     "replay gain:",
     "audio service type:",
@@ -157,8 +154,14 @@ _ERROR_KEYWORDS = re.compile(
     r"unsupported|expected",
     re.IGNORECASE,
 )
-_CONTEXT_PREFIX = re.compile(r"^\[[^\]]+ @ (0x)?[0-9a-fA-F]+\]\s*")
+_CONTEXT_PREFIX = re.compile(r"^(\[[^\]]+ @ (0x)?[0-9a-fA-F]+\]\s*)+")
 _KEY_VALUE_LINE = re.compile(r"^[\w.-]+\s{2,}:\s")
+# Statistics that ffmpeg prints during and after encoding
+_STATUS_PREFIXES = ("frame=", "size=", "video:")
+# Values from "-progress", the JSON output of loudnorm, and ffmpeg's last words
+_STATUS_DETAIL = re.compile(
+    r'^(fps=|stream_\d+_\d+_\w+=|[{}]$|"\w+" : "|Conversion failed!$)'
+)
 
 
 def summarize_ffmpeg_output(output: str, max_lines: int = 2) -> str:
@@ -171,6 +174,10 @@ def summarize_ffmpeg_output(output: str, max_lines: int = 2) -> str:
     `[component @ 0x...]` prefixes. If there is no such line, the first lines
     that look like errors are used instead.
 
+    Encoding statistics can come before or after the error. The lines after the
+    last statistics are only used if one of them looks like an error, since
+    encoders print their own statistics there.
+
     Args:
         output (str): The stderr output of ffmpeg
         max_lines (int, optional): Maximum number of lines to keep. Defaults to 2.
@@ -180,6 +187,7 @@ def summarize_ffmpeg_output(output: str, max_lines: int = 2) -> str:
     """
     all_lines: list[str] = []
     after_info: list[str] = []
+    before_status: list[str] = []
     for raw_line in CommandRunner.prune_ffmpeg_progress_from_output(
         output
     ).splitlines():
@@ -188,9 +196,19 @@ def summarize_ffmpeg_output(output: str, max_lines: int = 2) -> str:
             continue
         if line.lower().startswith(_INFO_LINE_PREFIXES) or _KEY_VALUE_LINE.match(line):
             after_info = []
+            before_status = []
+            continue
+        if line.startswith(_STATUS_PREFIXES):
+            before_status = after_info or before_status
+            after_info = []
+            continue
+        if _STATUS_DETAIL.match(line):
             continue
         all_lines.append(line)
         after_info.append(line)
+
+    if before_status and not any(_ERROR_KEYWORDS.search(x) for x in after_info):
+        after_info = before_status
 
     selected = after_info or [
         line for line in all_lines if _ERROR_KEYWORDS.search(line)

@@ -49,6 +49,87 @@ def test_summarize_ffmpeg_output(tail, expected):
     assert summarize_ffmpeg_output(FFMPEG_HEADER + tail) == expected
 
 
+LOUDNORM_JSON = """[Parsed_loudnorm_0 @ 0x7f]
+{
+"input_i" : "-inf",
+"normalization_type" : "linear",
+"target_offset" : "inf"
+}
+"""
+PROGRESS = """frame=0
+fps=0.00
+stream_0_0_q=-1.0
+bitrate=   0.0kbits/s
+total_size=0
+progress=end
+"""
+
+
+@pytest.mark.parametrize(
+    "tail,expected",
+    [
+        pytest.param(
+            "[matroska @ 0x5] Subtitle codec mov_text (94213) is not supported.\n"
+            "[out#0/matroska @ 0x5] Could not write header: Function not implemented\n"
+            + LOUDNORM_JSON
+            + "frame=    0 fps=0.0 q=-1.0 Lsize=       0KiB time=00:00:00.50\n"
+            + PROGRESS
+            + "[aac @ 0x5] Qavg: nan\n"
+            + "Conversion failed!",
+            "Subtitle codec mov_text (94213) is not supported.; "
+            "Could not write header: Function not implemented",
+            id="error before the statistics (FFmpeg 9)",
+        ),
+        pytest.param(
+            PROGRESS
+            + "[avi @ 0x5] H.264 bitstream malformed\n"
+            + "[out#0/avi @ 0x5] Error muxing a packet\n"
+            + "[out#0/avi @ 0x5] video:3kB audio:2kB subtitle:0kB\n"
+            + "size=      12kB time=00:00:00.12 bitrate= 815.7kbits/s\n"
+            + LOUDNORM_JSON
+            + "Conversion failed!",
+            "H.264 bitstream malformed; Error muxing a packet",
+            id="error between statistics",
+        ),
+        pytest.param(
+            "[libopus @ 0x5] No bit rate set. Defaulting to 64000 bps.\n"
+            + PROGRESS
+            + "av_interleaved_write_frame(): Input/output error\n"
+            + "Conversion failed!",
+            "av_interleaved_write_frame(): Input/output error",
+            id="warning before, error after the statistics",
+        ),
+        pytest.param(
+            "[aost#0:0/libopus @ 0x5] [enc:libopus @ 0x6] Error while opening encoder",
+            "Error while opening encoder",
+            id="two component prefixes (FFmpeg 9)",
+        ),
+    ],
+)
+def test_summarize_ffmpeg_output_skips_statistics(tail, expected):
+    assert summarize_ffmpeg_output(FFMPEG_HEADER + tail) == expected
+
+
+def test_cli_reports_unsupported_output_codec(tmp_path):
+    source = tmp_path / "input.mkv"
+    subprocess.run(
+        ["ffmpeg", "-v", "error"]
+        + ["-f", "lavfi", "-i", "color=size=16x16:duration=1"]
+        + ["-f", "lavfi", "-i", "sine=duration=1"]
+        + ["-c:v", "ffv1", "-c:a", "pcm_s16le", str(source)],
+        check=True,
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "ffmpeg_normalize", str(source)]
+        + ["-o", str(tmp_path / "output.webm")],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert "supported for WebM" in result.stderr
+    assert "fps=" not in result.stderr
+
+
 def test_summarize_ffmpeg_output_without_message():
     assert summarize_ffmpeg_output("") == "ffmpeg failed without an error message"
 
